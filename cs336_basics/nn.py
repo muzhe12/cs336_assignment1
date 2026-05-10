@@ -113,44 +113,49 @@ class SwiGLU(nn.Module):
 
 
 class RotaryPositionalEmbedding(nn.Module):
-    def __init__(self, theta: float, d_k: int, max_seq_len: int, device=None):
+    def __init__(self, theta: float, d_k: int, context_length: int, device=None):
         """
         初始化 RoPE 模块
         theta: 基准频率 (通常为 10000)
         d_k: 每个 Head 的维度 (必须是偶数)
-        max_seq_len: 最大序列长度
-        device: 计算设备
+        context_length: 最大序列长度
         """
         super().__init__()
         self.d_k = d_k
         
-        # 1. 校验：RoPE 要求 d_k 必须是偶数
-        if d_k % 2 != 0:
-            raise ValueError(f"RoPE requires even d_k, got {d_k}")
-        
-        # 2. 计算频率 omega_k = theta^(-2k / d)
-        # 只计算 d_k/2 个频率（成对旋转）
+        # 1. 计算频率频率 omega_k = theta^(-2k / d)
+        # 我们只需要计算 d_k/2 个频率，因为旋转是成对进行的
+        # arange(0, d_k, 2) 产生 [0, 2, 4, ..., d_k-2]，对应公式中的2k-2(k从1开始)
         powers = torch.arange(0, d_k, 2, device=device).float() / d_k
         freqs = 1.0 / (theta ** powers)  # 形状: (d_k/2,)
         
-        # 3. 创建位置序列 [0, 1, ..., max_seq_len - 1]
-        t = torch.arange(max_seq_len, device=device).float()  # 形状: (max_seq_len,)
+        # 2. 创建位置序列 [0, 1, ..., context_length - 1]
+        t = torch.arange(context_length, device=device).float()  # 形状: (context_length,)
         
-        # 4. 计算所有位置的角度（外积）
-        freqs_matrix = torch.outer(t, freqs)  # 形状: (max_seq_len, d_k/2)
+        # 3. 计算所有位置的所有角度 (外积)
+        # freqs_matrix 形状: (context_length, d_k/2)
+        freqs_matrix = torch.outer(t, freqs)
         
-        # 5. 预计算 cos/sin 并注册为 buffer（不保存到 state_dict）
+        # 4. 预计算 cos 和 sin 并作为 buffer 注册
+        # 使用 persistent=False 确保这些缓存不会被保存在 state_dict 中 (因为可以随时重新生成)
         self.register_buffer("cos_cached", freqs_matrix.cos(), persistent=False)
         self.register_buffer("sin_cached", freqs_matrix.sin(), persistent=False)
     
     def forward(self, x: torch.Tensor, token_positions: torch.Tensor) -> torch.Tensor:
-        # 1. 根据 token_positions 索引 cos/sin
+        # 1. 提取 cos/sin (..., context_length, d_k/2)
         cos = self.cos_cached[token_positions]
         sin = self.sin_cached[token_positions]
 
-        # 2. 强制设备和 dtype 对齐（避免 CPU/GPU 或 float32/float16 不匹配）
-        cos = cos.to(device=x.device, dtype=x.dtype)
-        sin = sin.to(device=x.device, dtype=x.dtype)
+        # 2. 维度对齐
+        # 只有当 x 是 4D (含 Head 维) 且 cos 是 3D (含 Batch 维) 时，才需要手动插入 Head 维。
+        # 对于 test_rope 这种 3D x vs 2D cos 的情况，PyTorch 会自动左侧补 1，无需操作。
+        if x.ndim > cos.ndim and cos.ndim >= 3:
+            cos = cos.unsqueeze(1)
+            sin = sin.unsqueeze(1)
+
+        # 确保类型一致
+        cos = cos.to(x.dtype)
+        sin = sin.to(x.dtype)
 
         # 3. 拆分并旋转
         x_even = x[..., 0::2]
@@ -215,8 +220,7 @@ def scaled_dot_product_attention(
 
 class CausalSelfAttention(nn.Module):
     def __init__(self, d_model: int, num_heads: int, bias: bool = False, 
-                 # 🔥 核心修改：context_length → max_seq_len（和适配器完全匹配）
-                 max_seq_len=None, theta=None, 
+                 context_length=None, theta=None, 
                  device=None, dtype=None):
         super().__init__()
         assert d_model % num_heads == 0, "d_model 必须能被 num_heads 整除"
@@ -225,7 +229,7 @@ class CausalSelfAttention(nn.Module):
         self.num_heads = num_heads
         self.d_k = d_model // num_heads
         
-        # 1. 定义 Q, K, V 的投影层
+        # 1. 定义 Q, K, V 的投影层（PDF 要求 3 次矩阵乘法）
         self.q_proj = Linear(d_model, d_model, device=device, dtype=dtype)
         self.k_proj = Linear(d_model, d_model, device=device, dtype=dtype)
         self.v_proj = Linear(d_model, d_model, device=device, dtype=dtype)
@@ -233,33 +237,40 @@ class CausalSelfAttention(nn.Module):
         # 2. 定义输出投影
         self.output_proj = Linear(d_model, d_model, device=device, dtype=dtype)
         
-        # 3. 实例化 RoPE（同步改参数名）
-        if theta is not None and max_seq_len is not None:
-            self.rope = RotaryPositionalEmbedding(theta, self.d_k, max_seq_len, device=device)
+        # 3. 实例化 RoPE
+        if theta is not None and context_length is not None:
+            self.rope = RotaryPositionalEmbedding(theta, self.d_k, context_length, device=device)
         else:
             self.rope = None
 
     def forward(self, x: torch.Tensor, token_positions: torch.Tensor = None) -> torch.Tensor:
         b, s, d = x.shape
         
-        # 步骤 1 & 2: 投影与拆分头
+        # 步骤 1 & 2: 投影与拆分头 (保持不变)
+        # q = self.q_proj(x).view(b, s, self.num_heads, self.d_k).transpose(1, 2)
+        # k = self.k_proj(x).view(b, s, self.num_heads, self.d_k).transpose(1, 2)
+        # v = self.v_proj(x).view(b, s, self.num_heads, self.d_k).transpose(1, 2)
         q = rearrange(self.q_proj(x), '... s (h d) -> ... h s d', h=self.num_heads)
         k = rearrange(self.k_proj(x), '... s (h d) -> ... h s d', h=self.num_heads)
         v = rearrange(self.v_proj(x), '... s (h d) -> ... h s d', h=self.num_heads)
         
+
         # 步骤 3: 应用 RoPE
+        # 只有当模块存在时才应用
         if self.rope is not None:
+            # 如果没传位置，且 RoPE 需要位置，则生成默认位置
             if token_positions is None:
+                # 适配各种 Batch 维度，使用 expand 比 repeat 更高效
                 batch_dims = x.shape[:-2]
                 token_positions = torch.arange(s, device=x.device).expand(*batch_dims, s)
             
             q = self.rope(q, token_positions)
             k = self.rope(k, token_positions)
 
-        # 因果mask
+        # 生成下三角矩阵
         mask = torch.tril(torch.ones(s, s, device=x.device, dtype=torch.bool))
 
-        # 步骤 5: SDPA
+        # 步骤 5: SDPA (SDPA 内部应能处理 mask 为 None 的情况)
         attn_out = scaled_dot_product_attention(q, k, v, mask=mask)
         
         # 步骤 6 & 7: 合并与输出投影
@@ -272,7 +283,7 @@ import torch.nn as nn
 from .nn import Embedding, RMSNorm, Linear, CausalSelfAttention, SwiGLU
 
 class TransformerBlock(nn.Module):
-    def __init__(self, d_model: int, num_heads: int, d_ff: int, max_seq_len: int,
+    def __init__(self, d_model: int, num_heads: int, d_ff: int, context_length: int,
                  theta: float, device=None, dtype=None, 
                  use_rms_norm: bool = True,
                  norm_mode: str = "pre",   # 选项: "pre", "post"
@@ -288,7 +299,7 @@ class TransformerBlock(nn.Module):
         self.attn = CausalSelfAttention(
             d_model=d_model, 
             num_heads=num_heads, 
-            max_seq_len=max_seq_len, 
+            context_length=context_length, 
             theta=theta,
             device=device, 
             dtype=dtype
